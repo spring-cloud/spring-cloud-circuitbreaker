@@ -47,3 +47,56 @@ public Customizer<Resilience4JCircuitBreakerFactory> defaultCustomizer() {
 }
 ----
 
+[[propagating-thread-bound-state]]
+== Propagating Thread-Bound State
+
+By default the circuit breaker runs your code on a thread of its `ExecutorService`, not on the calling thread.
+Anything the calling thread holds in a `ThreadLocal` (for example a tenant or user context, or `RequestContextHolder`) is therefore not visible inside the circuit breaker.
+
+You can set a Spring `TaskDecorator` on the `Resilience4JCircuitBreakerFactory` to carry such state over.
+The decorator is called on the calling thread each time a call is run, so it can capture the state, and the `Runnable` it returns makes the state available on the thread that executes the call.
+The decorator is applied however the call is executed, whether on the `ExecutorService`, in a thread pool bulkhead, or on the calling thread when the thread pool is disabled.
+
+[source,java]
+----
+@Bean
+public Customizer<Resilience4JCircuitBreakerFactory> taskDecoratorCustomizer() {
+	return factory -> factory.configureTaskDecorator(runnable -> {
+		String tenant = TenantContext.get(); // runs on the calling thread
+		return () -> {
+			String previous = TenantContext.get();
+			TenantContext.set(tenant); // runs on the circuit breaker thread
+			try {
+				runnable.run();
+			}
+			finally {
+				TenantContext.set(previous); // restore, the thread is reused
+			}
+		};
+	});
+}
+----
+
+If the https://docs.micrometer.io/context-propagation/reference/[Micrometer Context Propagation] library is on your classpath, you can use Spring Framework's `ContextPropagatingTaskDecorator`.
+It propagates every `ThreadLocal` that has a `ThreadLocalAccessor` registered with the `ContextRegistry`.
+
+[source,java]
+----
+@Bean
+public Customizer<Resilience4JCircuitBreakerFactory> contextPropagationCustomizer() {
+	return factory -> factory.configureTaskDecorator(new ContextPropagatingTaskDecorator());
+}
+----
+
+NOTE: A `TaskDecorator` is a convenient alternative to wrapping the `ExecutorService` (as shown above for the security context), which remains an option.
+The `TaskDecorator` also covers calls that do not use the circuit breaker's own `ExecutorService`, such as the thread pool bulkhead.
+It is not used by the reactive circuit breaker; see <<reactive-context-propagation>>.
+
+[[reactive-context-propagation]]
+=== Reactive Circuit Breakers
+
+`ReactiveResilience4JCircuitBreaker` does not run your `Mono` or `Flux` on an executor of its own, so there is no `TaskDecorator` to configure.
+The `Mono` or `Flux` runs on whichever thread subscribes to it.
+Use Reactor's `Context` for request-scoped data.
+To make `ThreadLocal` values available inside reactive operators, register a `ThreadLocalAccessor` with Micrometer's `ContextRegistry` and enable Reactor's automatic context propagation with `Hooks.enableAutomaticContextPropagation()`.
+

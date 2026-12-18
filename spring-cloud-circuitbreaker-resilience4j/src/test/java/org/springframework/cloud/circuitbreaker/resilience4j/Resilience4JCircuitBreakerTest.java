@@ -36,6 +36,7 @@ import org.junit.Test;
 
 import org.springframework.cloud.client.circuitbreaker.CircuitBreaker;
 import org.springframework.cloud.client.circuitbreaker.NoFallbackAvailableException;
+import org.springframework.core.task.TaskDecorator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -45,11 +46,101 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 public class Resilience4JCircuitBreakerTest {
 
+	static final ThreadLocal<String> TENANT = new ThreadLocal<>();
+
+	/** Copies {@link #TENANT} to the executing thread and restores the previous value. */
+	static final TaskDecorator TENANT_DECORATOR = runnable -> {
+		String tenant = TENANT.get();
+		return () -> {
+			String previous = TENANT.get();
+			TENANT.set(tenant);
+			try {
+				runnable.run();
+			}
+			finally {
+				if (previous == null) {
+					TENANT.remove();
+				}
+				else {
+					TENANT.set(previous);
+				}
+			}
+		};
+	};
+
 	Resilience4JConfigurationProperties properties = null;
 
 	@Before
 	public void before() {
 		properties = new Resilience4JConfigurationProperties();
+	}
+
+	@Test
+	public void threadLocalIsNotPropagatedWithoutTaskDecorator() {
+		TENANT.set("acme");
+		try {
+			CircuitBreaker cb = new Resilience4JCircuitBreakerFactory(CircuitBreakerRegistry.ofDefaults(),
+					TimeLimiterRegistry.ofDefaults(), null, properties)
+				.create("foo");
+			assertThat(cb.run(TENANT::get)).isNull();
+		}
+		finally {
+			TENANT.remove();
+		}
+	}
+
+	@Test
+	public void taskDecoratorPropagatesThreadLocalToExecutorThread() {
+		TENANT.set("acme");
+		try {
+			Resilience4JCircuitBreakerFactory factory = new Resilience4JCircuitBreakerFactory(
+					CircuitBreakerRegistry.ofDefaults(), TimeLimiterRegistry.ofDefaults(), null, properties);
+			factory.configureTaskDecorator(TENANT_DECORATOR);
+			Thread caller = Thread.currentThread();
+			CircuitBreaker cb = factory.create("foo");
+			String[] seen = cb
+				.run(() -> new String[] { TENANT.get(), String.valueOf(Thread.currentThread() != caller) });
+			assertThat(seen).containsExactly("acme", "true");
+			// the calling thread keeps its own value
+			assertThat(TENANT.get()).isEqualTo("acme");
+		}
+		finally {
+			TENANT.remove();
+		}
+	}
+
+	@Test
+	public void taskDecoratorDoesNotLeakThreadLocalToExecutorThread() {
+		TENANT.set("acme");
+		try {
+			Resilience4JCircuitBreakerFactory factory = new Resilience4JCircuitBreakerFactory(
+					CircuitBreakerRegistry.ofDefaults(), TimeLimiterRegistry.ofDefaults(), null, properties);
+			factory.configureTaskDecorator(TENANT_DECORATOR);
+			factory.configureExecutorService(java.util.concurrent.Executors.newSingleThreadExecutor());
+			CircuitBreaker cb = factory.create("foo");
+			cb.run(TENANT::get);
+			TENANT.remove();
+			// the single executor thread is reused and must have been cleaned up
+			assertThat(cb.run(TENANT::get)).isNull();
+		}
+		finally {
+			TENANT.remove();
+		}
+	}
+
+	@Test
+	public void taskDecoratorIsAppliedWithThreadPoolDisabled() {
+		properties.setDisableThreadPool(true);
+		TENANT.set("acme");
+		try {
+			Resilience4JCircuitBreakerFactory factory = new Resilience4JCircuitBreakerFactory(
+					CircuitBreakerRegistry.ofDefaults(), TimeLimiterRegistry.ofDefaults(), null, properties);
+			factory.configureTaskDecorator(TENANT_DECORATOR);
+			assertThat(factory.create("foo").run(TENANT::get)).isEqualTo("acme");
+		}
+		finally {
+			TENANT.remove();
+		}
 	}
 
 	@Test

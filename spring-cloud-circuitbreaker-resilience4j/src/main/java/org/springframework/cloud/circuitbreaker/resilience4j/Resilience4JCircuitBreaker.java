@@ -21,6 +21,7 @@ import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -32,6 +33,7 @@ import org.jspecify.annotations.Nullable;
 
 import org.springframework.cloud.client.circuitbreaker.CircuitBreaker;
 import org.springframework.cloud.client.circuitbreaker.Customizer;
+import org.springframework.core.task.TaskDecorator;
 
 /**
  * @author Ryan Baxter
@@ -65,12 +67,25 @@ public class Resilience4JCircuitBreaker implements CircuitBreaker {
 
 	private final boolean disableTimeLimiter;
 
+	private final @Nullable TaskDecorator taskDecorator;
+
 	public Resilience4JCircuitBreaker(String id, String groupName,
 			io.github.resilience4j.circuitbreaker.CircuitBreakerConfig circuitBreakerConfig,
 			TimeLimiterConfig timeLimiterConfig, CircuitBreakerRegistry circuitBreakerRegistry,
 			TimeLimiterRegistry timeLimiterRegistry, @Nullable ExecutorService executorService,
 			Optional<Customizer<io.github.resilience4j.circuitbreaker.CircuitBreaker>> circuitBreakerCustomizer,
 			@Nullable Resilience4jBulkheadProvider bulkheadProvider, boolean disableTimeLimiter) {
+		this(id, groupName, circuitBreakerConfig, timeLimiterConfig, circuitBreakerRegistry, timeLimiterRegistry,
+				executorService, circuitBreakerCustomizer, bulkheadProvider, disableTimeLimiter, null);
+	}
+
+	public Resilience4JCircuitBreaker(String id, String groupName,
+			io.github.resilience4j.circuitbreaker.CircuitBreakerConfig circuitBreakerConfig,
+			TimeLimiterConfig timeLimiterConfig, CircuitBreakerRegistry circuitBreakerRegistry,
+			TimeLimiterRegistry timeLimiterRegistry, @Nullable ExecutorService executorService,
+			Optional<Customizer<io.github.resilience4j.circuitbreaker.CircuitBreaker>> circuitBreakerCustomizer,
+			@Nullable Resilience4jBulkheadProvider bulkheadProvider, boolean disableTimeLimiter,
+			@Nullable TaskDecorator taskDecorator) {
 		this.id = id;
 		this.groupName = groupName;
 		this.circuitBreakerConfig = circuitBreakerConfig;
@@ -81,6 +96,7 @@ public class Resilience4JCircuitBreaker implements CircuitBreaker {
 		this.circuitBreakerCustomizer = circuitBreakerCustomizer;
 		this.bulkheadProvider = bulkheadProvider;
 		this.disableTimeLimiter = disableTimeLimiter;
+		this.taskDecorator = taskDecorator;
 		this.tags = Map.of(CIRCUIT_BREAKER_GROUP_TAG, this.groupName);
 	}
 
@@ -95,7 +111,8 @@ public class Resilience4JCircuitBreaker implements CircuitBreaker {
 	}
 
 	@Override
-	public <T> T run(Supplier<T> toRun, Function<@Nullable Throwable, T> fallback) {
+	public <T> T run(Supplier<T> originalToRun, Function<@Nullable Throwable, T> fallback) {
+		final Supplier<T> toRun = decorate(originalToRun);
 		final Map<String, String> tags = Map.of(CIRCUIT_BREAKER_GROUP_TAG, this.groupName);
 		Optional<TimeLimiter> timeLimiter = loadTimeLimiter();
 		io.github.resilience4j.circuitbreaker.CircuitBreaker defaultCircuitBreaker = registry.circuitBreaker(this.id,
@@ -138,6 +155,23 @@ public class Resilience4JCircuitBreaker implements CircuitBreaker {
 				return getAndApplyFallback(decorator, fallback);
 			}
 		}
+	}
+
+	/**
+	 * Applies the configured {@link TaskDecorator}, if any. The decorator is invoked on
+	 * the calling thread, so it can capture thread-bound state that the returned
+	 * {@link Runnable} then makes available on whichever thread runs the call.
+	 */
+	private <T> Supplier<T> decorate(Supplier<T> toRun) {
+		if (this.taskDecorator == null) {
+			return toRun;
+		}
+		final AtomicReference<T> result = new AtomicReference<>();
+		final Runnable decorated = this.taskDecorator.decorate(() -> result.set(toRun.get()));
+		return () -> {
+			decorated.run();
+			return result.get();
+		};
 	}
 
 	private static <T> T getAndApplyFallback(Supplier<T> supplier, Function<@Nullable Throwable, T> fallback) {
