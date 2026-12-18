@@ -39,6 +39,7 @@ import org.jspecify.annotations.Nullable;
 import org.springframework.cloud.client.circuitbreaker.CircuitBreakerFactory;
 import org.springframework.cloud.client.circuitbreaker.Customizer;
 import org.springframework.cloud.client.circuitbreaker.observation.ObservedCircuitBreaker;
+import org.springframework.core.task.TaskDecorator;
 import org.springframework.util.Assert;
 
 /**
@@ -72,6 +73,8 @@ public class Resilience4JCircuitBreakerFactory extends
 	private Resilience4JConfigurationProperties resilience4JConfigurationProperties;
 
 	private ObservationRegistry observationRegistry = ObservationRegistry.NOOP;
+
+	private @Nullable TaskDecorator taskDecorator;
 
 	public Resilience4JCircuitBreakerFactory(CircuitBreakerRegistry circuitBreakerRegistry,
 			TimeLimiterRegistry timeLimiterRegistry, Resilience4jBulkheadProvider bulkheadProvider) {
@@ -120,6 +123,18 @@ public class Resilience4JCircuitBreakerFactory extends
 
 	public void configureExecutorService(ExecutorService executorService) {
 		this.executorService = executorService;
+	}
+
+	/**
+	 * Configures a {@link TaskDecorator} that is applied to every call run through a
+	 * circuit breaker created by this factory. Use it to make thread-bound state (for
+	 * example {@link ThreadLocal} values) of the calling thread available on the thread
+	 * that executes the call, for instance with Spring Framework's
+	 * {@code ContextPropagatingTaskDecorator}.
+	 * @param taskDecorator the decorator, or {@code null} to remove a previous one
+	 */
+	public void configureTaskDecorator(@Nullable TaskDecorator taskDecorator) {
+		this.taskDecorator = taskDecorator;
 	}
 
 	/**
@@ -199,15 +214,17 @@ public class Resilience4JCircuitBreakerFactory extends
 			}));
 		if (resilience4JConfigurationProperties.isDisableThreadPool()) {
 			return new Resilience4JCircuitBreaker(id, groupName, circuitBreakerConfig, timeLimiterConfig,
-					circuitBreakerRegistry, timeLimiterRegistry, Optional.ofNullable(circuitBreakerCustomizers.get(id)),
-					bulkheadProvider);
+					circuitBreakerRegistry, timeLimiterRegistry, null,
+					Optional.ofNullable(circuitBreakerCustomizers.get(id)), bulkheadProvider, false,
+					this.taskDecorator);
 		}
 		else {
 			boolean isDisableTimeLimiter = ConfigurationPropertiesUtils
 				.isDisableTimeLimiter(this.resilience4JConfigurationProperties, id, groupName);
 			return new Resilience4JCircuitBreaker(id, groupName, circuitBreakerConfig, timeLimiterConfig,
 					circuitBreakerRegistry, timeLimiterRegistry, circuitBreakerExecutorService,
-					Optional.ofNullable(circuitBreakerCustomizers.get(id)), bulkheadProvider, isDisableTimeLimiter);
+					Optional.ofNullable(circuitBreakerCustomizers.get(id)), bulkheadProvider, isDisableTimeLimiter,
+					this.taskDecorator);
 		}
 
 	}
